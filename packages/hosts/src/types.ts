@@ -15,6 +15,7 @@ export interface HostPaths {
   codexHome: string;
   zcodeHome: string;
   workbuddyHome: string;
+  claudeHome: string;
 }
 
 export interface HostAdapter {
@@ -64,15 +65,21 @@ export interface WriteOutcome {
 
 export interface HostWriter {
   readonly targetHost: HostId;
+  /** An overwrite either replaces the transcript atomically or leaves it untouched. */
+  readonly atomicOverwrite?: boolean;
   /** Version gate; throws when the store is newer than this build knows. */
   assertSchema(): Promise<void>;
   /** True while the host process can still write the store. */
-  isBusy(): Promise<boolean>;
+  isBusy(nativeId?: string): Promise<boolean>;
   fingerprint(nativeId: string): Promise<string | undefined>;
   /** Insert a new session (never touches the source). */
   insert(detail: SessionDetail, options?: WriteOptions): Promise<WriteOutcome>;
   /** Replace a Bridge-created target in place after fingerprint verification. */
-  overwrite(detail: SessionDetail, nativeId: string): Promise<WriteOutcome>;
+  overwrite(
+    detail: SessionDetail,
+    nativeId: string,
+    expectedFingerprint?: string,
+  ): Promise<WriteOutcome>;
   remove(nativeId: string): void;
   openCommand(nativeId: string): string;
 }

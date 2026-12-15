@@ -17,7 +17,7 @@ interface Props {
   loading: boolean;
   error?: string;
   selectedHost?: HostId;
-  writable?: boolean;
+  canCopy: boolean;
   onSwitch(): void;
   onOpenFolder(ref: SessionRef): void;
 }
@@ -42,7 +42,7 @@ export function SessionPreview({
   loading,
   error,
   selectedHost,
-  writable = true,
+  canCopy,
   onSwitch,
   onOpenFolder,
 }: Props) {
@@ -89,7 +89,6 @@ export function SessionPreview({
   }
 
   const session = detail.session;
-  const canSwitch = writable;
   return (
     <section className="preview-pane">
       <header className="preview-head">
@@ -108,10 +107,15 @@ export function SessionPreview({
             {num(turns.length, lang)} {t("turnUnit", { n: turns.length })} ·{" "}
             {num(detail.parts.length, lang)} {t("partContentUnit", { n: detail.parts.length })}
           </span>
-          {!session.desktopVisible && <span className="badge cli">{t("cliOnly")}</span>}
+          {!session.desktopVisible && (
+            <span className="badge cli">
+              {t(session.host === "qoder" ? "agentConversation" : "cliOnly")}
+            </span>
+          )}
+          {session.archived && <span className="badge">{t("archived")}</span>}
         </div>
         <div className="preview-actions">
-          <button type="button" className="primary" onClick={onSwitch} disabled={!canSwitch}>
+          <button type="button" className="primary" onClick={onSwitch} disabled={!canCopy}>
             <Copy aria-hidden="true" />
             {t("copyTo")}
           </button>
@@ -126,9 +130,7 @@ export function SessionPreview({
             {t("openWorkdir")}
           </button>
         </div>
-        {!canSwitch && (
-          <div className="note">{t("notWritableNote", { host: HOST_LABEL[session.host] })}</div>
-        )}
+        {!canCopy && <div className="note">{t("noCopyTarget")}</div>}
         {detail.warnings.length > 0 && (
           <div className="warnings">
             {detail.warnings.map((warning) => (

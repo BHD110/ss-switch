@@ -1,11 +1,14 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { HostId } from "@bridge/contracts";
 import type { HostPaths } from "@bridge/hosts";
-
 import {
+  asArray,
+  asRecord,
+  claudeProjectsDir,
   codexDbPath,
   codexIndexPath,
+  str,
   workbuddyDbPath,
   workbuddyProjectsDir,
   zcodeDbPath,
@@ -302,6 +305,74 @@ export function verifyWorkbuddy(
   return { ok: checks.every((check) => check.ok), checks };
 }
 
+export function verifyClaudeCode(
+  paths: HostPaths,
+  nativeId: string,
+  expected: { messages: number; parts?: number; file?: string },
+): VerificationResult {
+  const file = expected.file ? resolve(expected.file) : "";
+  const found =
+    basename(file) === `${nativeId}.jsonl` &&
+    dirname(dirname(file)) === resolve(claudeProjectsDir(paths)) &&
+    existsSync(file);
+  const checks: VerificationCheck[] = [
+    { name: "transcript", ok: found, detail: file || "missing" },
+  ];
+  if (!found) return { ok: false, checks };
+  let messages = 0;
+  let parts = 0;
+  let parent: string | null = null;
+  let valid = true;
+  const ids = new Set<string>();
+  try {
+    for (const line of readFileSync(file, "utf8").split("\n").filter(Boolean)) {
+      const row = asRecord(JSON.parse(line));
+      if (row?.sessionId === nativeId && row.type === "custom-title") continue;
+      const role = row?.type;
+      const message = asRecord(row?.message);
+      const id = str(row?.uuid);
+      const content = asArray(message?.content);
+      if (
+        !row ||
+        row.sessionId !== nativeId ||
+        !id ||
+        ids.has(id) ||
+        row.parentUuid !== parent ||
+        (role !== "user" && role !== "assistant") ||
+        message?.role !== role ||
+        !content.length ||
+        content.some((value) => {
+          const part = asRecord(value);
+          return part?.type !== "text" || !str(part.text);
+        })
+      ) {
+        valid = false;
+        break;
+      }
+      ids.add(id);
+      parent = id;
+      messages += 1;
+      parts += content.length;
+    }
+  } catch {
+    valid = false;
+  }
+  checks.push({ name: "message-chain", ok: valid, detail: valid ? "valid" : "invalid" });
+  checks.push({
+    name: "message-count",
+    ok: messages > 0 && messages === expected.messages,
+    detail: `${messages}/${expected.messages}`,
+  });
+  if (expected.parts !== undefined) {
+    checks.push({
+      name: "part-count",
+      ok: parts === expected.parts,
+      detail: `${parts}/${expected.parts}`,
+    });
+  }
+  return { ok: checks.every((check) => check.ok), checks };
+}
+
 export function verifyHost(
   host: HostId,
   paths: HostPaths,
@@ -333,5 +404,6 @@ export function verifyHost(
       file: expected.file,
     });
   }
+  if (host === "claude") return verifyClaudeCode(paths, nativeId, expected);
   return { ok: false, checks: [{ name: "host", ok: false, detail: `${host} is read-only` }] };
 }

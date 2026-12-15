@@ -13,8 +13,10 @@ export const en = {
   restore: "Restore",
   lightMode: "Light",
   darkMode: "Dark",
-  langSwitchTitle: "Switch interface language",
-  langSwitchLabel: "中文",
+  settings: "Settings",
+  interfaceLanguage: "Interface language",
+  hideArchived: "Hide archived",
+  hideQoderAgentChats: "Hide Qoder agent chats",
   copiedToast: "Copied to {host}: {id}. Restart the target app to see it in the list.",
   openFolderFailed: "Could not open the folder",
   workdirDesktopOnly: "Open the working folder from the ss switch desktop app",
@@ -23,7 +25,7 @@ export const en = {
   undoDone: "Copy undone",
   desktopOnlyError: "Open this page in the ss switch desktop app (window.bridge is unavailable)",
 
-  rescanTitle: "Rescan all four agents",
+  rescanTitle: "Rescan agents",
   scanning: "Scanning",
   refresh: "Refresh",
   agent: "Agents",
@@ -41,6 +43,8 @@ export const en = {
   noMatchesHint: "Try another keyword, or refresh from the left panel.",
   untitled: "Untitled session",
   cliOnly: "CLI only",
+  agentConversation: "Agent chat",
+  archived: "Archived",
   branched: "Branched",
 
   noCwd: "(No working folder)",
@@ -60,14 +64,12 @@ export const en = {
 
   loadingSession: "Loading session…",
   pickSession: "Select a session",
-  pickSessionBody:
-    "The left side lists local sessions from all four agents. Select one to read it, then copy it to any other agent to continue.",
+  pickSessionBody: "Expand a project and select a session to read it or copy it to another agent.",
   updatedAt: "Updated {time}",
   copyTo: "Copy to…",
   openWorkdir: "Open working folder",
   noCwdTitle: "This session has no recorded working folder",
-  notWritableNote:
-    "{host} is not writable right now. Quit the target app or check its data directory.",
+  noCopyTarget: "No writable target is available.",
   loadMore: { one: "Load more · {n} turn remaining", other: "Load more · {n} turns remaining" },
   noMessages: "This session has no readable messages.",
   outcomeCompleted: "Completed",

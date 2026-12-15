@@ -184,6 +184,7 @@ function context(): { ctx: ImportContext; writer: FakeWriter; db: BridgeStore } 
       codex: new FakeAdapter("codex"),
       zcode: new FakeAdapter("zcode"),
       workbuddy: new FakeAdapter("workbuddy"),
+      claude: new FakeAdapter("claude"),
     },
     writers: { zcode: writer },
     store: db,

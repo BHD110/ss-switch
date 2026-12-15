@@ -11,6 +11,7 @@ async function main(): Promise<void> {
       codex: paths.codexHome,
       zcode: paths.zcodeHome,
       workbuddy: paths.workbuddyHome,
+      claude: paths.claudeHome,
     },
     hosts: [] as unknown[],
     writes: {} as Record<string, unknown>,

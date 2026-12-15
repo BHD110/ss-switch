@@ -407,7 +407,7 @@ button:disabled {
 
 .desktop-titlebar {
   min-height: 84px;
-  padding: 38px 0 10px 22px;
+  padding: 38px 20px 10px 22px;
 }
 
 .desktop-shell .rail-head,
@@ -477,17 +477,53 @@ button:disabled {
   margin-left: auto;
 }
 
-.language-button {
-  white-space: nowrap;
+.settings-trigger {
+  anchor-name: --settings-trigger;
 }
 
-.language-flag {
-  display: block;
-  flex: none;
-  width: 20px;
-  height: 15px;
-  object-fit: cover;
+.settings-panel {
+  position: fixed;
+  position-anchor: --settings-trigger;
+  inset: auto;
+  top: anchor(bottom);
+  right: anchor(right);
+  width: 272px;
+  margin: 8px 0 0;
+  padding: 6px 12px;
   border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--bg-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+  font-size: 12px;
+}
+
+.settings-row + .settings-row {
+  border-top: 1px solid var(--line);
+}
+
+.settings-row select {
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+}
+
+.settings-row input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
 }
 
 .ghost {
@@ -614,14 +650,50 @@ button:disabled {
   margin-top: 12px;
 }
 
-.group-label {
-  color: var(--faint);
-  font-size: 11.5px;
+.project-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--muted);
+  text-align: left;
+  font-size: 12px;
   font-weight: 600;
-  padding: 4px 10px 6px;
+}
+
+.project-toggle:hover,
+.project-toggle[aria-expanded="true"] {
+  background: var(--panel-2);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.project-toggle svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.project-toggle[aria-expanded="true"] .project-chevron {
+  transform: rotate(90deg);
+}
+
+.project-path {
+  flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.project-count {
+  flex: none;
+  color: var(--faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .session-card {
@@ -670,6 +742,7 @@ button:disabled {
 .card-meta {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 5px;
   color: var(--faint);
@@ -708,6 +781,10 @@ button:disabled {
 .host-chip[data-host="workbuddy"] {
   color: var(--violet);
   border-color: color-mix(in srgb, var(--violet) 45%, transparent);
+}
+
+.host-chip[data-host="claude"] {
+  color: var(--orange);
 }
 
 .badge {

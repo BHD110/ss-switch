@@ -20,9 +20,14 @@ if (-not (Test-Path $unpackedExe)) {
 
 $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
 if (-not $compiler) {
-  foreach ($programFiles in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
-    if (-not $programFiles) { continue }
-    $candidate = Join-Path $programFiles "Inno Setup 6/ISCC.exe"
+  $candidates = @(
+    $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6/ISCC.exe" }),
+    $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles "Inno Setup 6/ISCC.exe" }),
+    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Programs/Inno Setup 6/ISCC.exe" }),
+    "D:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+    "D:\Program Files\Inno Setup 6\ISCC.exe"
+  ) | Where-Object { $_ }
+  foreach ($candidate in $candidates) {
     if (Test-Path $candidate) {
       $compiler = $candidate
       break

@@ -7,9 +7,10 @@ export const HOST_LABEL: Record<HostId, string> = {
   zcode: "ZCode",
   codex: "Codex",
   workbuddy: "WorkBuddy",
+  claude: "Claude Code",
 };
 
-export const HOST_ORDER: HostId[] = ["qoder", "zcode", "codex", "workbuddy"];
+export const HOST_ORDER: HostId[] = ["qoder", "zcode", "codex", "workbuddy", "claude"];
 
 export function shortPath(path: string, keep: number, t: Translate): string {
   if (!path) return t("noCwd");

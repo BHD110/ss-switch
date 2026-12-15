@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-
 import type {
   DivergenceInfo,
   Fidelity,
@@ -15,7 +14,9 @@ import type {
   UiLocale,
   UndoResult,
 } from "@bridge/contracts";
+import { HOST_IDS } from "@bridge/contracts";
 import type { HostAdapter, HostPaths, HostWriter } from "@bridge/hosts";
+import { CLAUDE_UNSUPPORTED_PARTS } from "@bridge/hosts";
 import type { BridgeStore } from "@bridge/store";
 import { verifyHost } from "@bridge/verify";
 
@@ -42,7 +43,9 @@ export async function planImport(
   const writer = ctx.writers[targetHost];
   const sourceAdapter = ctx.adapters[request.source.host];
   const detail = await readSource(sourceAdapter, request.source);
-  const fidelity = fidelityFor(detail);
+  const claudeAdaptsContent =
+    targetHost === "claude" && detail.parts.some((part) => part.kind !== "text");
+  const fidelity = claudeAdaptsContent ? "adapted" : fidelityFor(detail);
   const dropped = droppedParts(detail, targetHost);
   const toolCalls = detail.parts.filter(
     (part) => part.kind === "tool_call" && Boolean(part.toolCallId),
@@ -85,6 +88,16 @@ export async function planImport(
   }
 
   const warnings = [...detail.warnings];
+  if (
+    claudeAdaptsContent &&
+    detail.parts.some((part) => ["reasoning", "tool_call", "tool_result"].includes(part.kind))
+  ) {
+    warnings.push(
+      request.locale === "en"
+        ? "Historical tool and reasoning records will be converted to text in Claude Code."
+        : "历史工具调用和思考记录会以文本写入 Claude Code。",
+    );
+  }
   let requiresRestart = false;
   let targetRunning = false;
   if (writer) {
@@ -93,7 +106,7 @@ export async function planImport(
     } catch (error) {
       blockers.push(error instanceof Error ? error.message : String(error));
     }
-    if (await writer.isBusy()) {
+    if (await writer.isBusy(request.mode === "overwrite" ? request.targetNativeId : undefined)) {
       targetRunning = true;
       if (request.allowRunningWrite === true && request.mode === "new_copy") {
         requiresRestart = true;
@@ -179,6 +192,9 @@ export async function runImport(
   const touching = ctx.store.lineageTouching(request.targetHost, targetNativeId);
   let lineageId = touching?.lineage.id;
   const lineageSide = touching?.side;
+  const overwriteFingerprint =
+    touching &&
+    (lineageSide === "src" ? touching.lineage.srcFpAtImport : touching.lineage.dstFpAtImport);
   if (!lineageId) {
     lineageId = ctx.store.addLineage({
       srcSessionId: request.source.nativeId,
@@ -194,10 +210,20 @@ export async function runImport(
   }
 
   ctx.store.updateTx(txId, "writing");
+  let overwriteCompleted = false;
   try {
+    if (
+      request.mode === "overwrite" &&
+      writer.atomicOverwrite &&
+      !backup.files.some(
+        (file) =>
+          file.original === existingFile && file.sha256 && file.sha256 === overwriteFingerprint,
+      )
+    )
+      throw new Error(planMessages(request.locale).overwriteChanged);
     const outcome =
       request.mode === "overwrite"
-        ? await writer.overwrite(detail, targetNativeId)
+        ? await writer.overwrite(detail, targetNativeId, overwriteFingerprint)
         : await writer.insert(detail, {
             nativeId: targetNativeId,
             title: copyTitle,
@@ -207,6 +233,7 @@ export async function runImport(
             sourceSessionId: request.source.nativeId,
             sourceModel: detail.session.model,
           });
+    overwriteCompleted = request.mode === "overwrite";
 
     ctx.store.updateTx(txId, "verifying", { steps: outcome.steps });
     const verification = verifyHost(request.targetHost, ctx.paths, targetNativeId, {
@@ -226,6 +253,8 @@ export async function runImport(
 
     const writtenFingerprint =
       (await ctx.adapters[request.targetHost].deepFingerprint(targetNativeId)) ?? "";
+    if (writer.atomicOverwrite && !writtenFingerprint)
+      throw new Error("Post-write fingerprint is missing");
     if (lineageId) {
       // A write on the original side updates the source fingerprint; a write on
       // the imported side updates the destination fingerprint.
@@ -233,7 +262,9 @@ export async function runImport(
         ctx.store.updateLineageSrcFingerprint(lineageId, writtenFingerprint);
       else ctx.store.updateLineageDstFingerprint(lineageId, writtenFingerprint);
     }
-    ctx.store.updateTx(txId, "committed", { steps: outcome.steps });
+    ctx.store.updateTx(txId, "committed", {
+      steps: [...outcome.steps, { step: "written-fingerprint", detail: writtenFingerprint }],
+    });
     await refreshIndex(ctx, request.targetHost);
 
     return {
@@ -254,7 +285,7 @@ export async function runImport(
     ctx.store.updateTx(txId, "failed", { error: message });
     try {
       if (request.mode === "new_copy") writer.remove(targetNativeId);
-      else await restoreBackup(backup);
+      else if (!writer.atomicOverwrite || overwriteCompleted) await restoreBackup(backup);
     } catch {
       // A failed rollback is visible through the tx row; never hide the original error.
     }
@@ -290,7 +321,7 @@ export async function undoImport(ctx: ImportContext, txId: string): Promise<Undo
   if (!writer || !nativeId) {
     return { ok: false, txId, removedTargets: [], error: "Target is not writable" };
   }
-  if (await writer.isBusy()) {
+  if (await writer.isBusy(nativeId)) {
     return {
       ok: false,
       txId,
@@ -299,6 +330,18 @@ export async function undoImport(ctx: ImportContext, txId: string): Promise<Undo
     };
   }
   try {
+    if (writer.atomicOverwrite) {
+      await writer.assertSchema();
+      const expected = ctx.store.getTxWrittenFingerprint(txId);
+      if (!expected || (await writer.fingerprint(nativeId)) !== expected) {
+        return {
+          ok: false,
+          txId,
+          removedTargets: [],
+          error: "Target changed after import; undo would remove newer history",
+        };
+      }
+    }
     if (tx.kind === "overwrite" && tx.backupDir) {
       const { readManifest } = await import("./backup");
       const manifest = await readManifest(tx.backupDir);
@@ -366,15 +409,8 @@ async function readSource(adapter: HostAdapter, ref: SessionRef): Promise<Sessio
 
 function splitRef(value: string, fallbackHost: HostId): [HostId, string] {
   const [maybeHost, ...rest] = value.split(":");
-  if (
-    rest.length &&
-    (maybeHost === "qoder" ||
-      maybeHost === "codex" ||
-      maybeHost === "zcode" ||
-      maybeHost === "workbuddy")
-  ) {
-    return [maybeHost, rest.join(":")];
-  }
+  const host = HOST_IDS.find((id) => id === maybeHost);
+  if (host && rest.length) return [host, rest.join(":")];
   return [fallbackHost, value];
 }
 
@@ -387,18 +423,20 @@ function fidelityFor(detail: SessionDetail): Fidelity {
   return hasTools ? "adapted" : "high";
 }
 
-const DROPPABLE: Record<HostId, Set<StoredPart["kind"]>> = {
+const DROPPABLE: Partial<Record<HostId, Set<StoredPart["kind"]>>> = {
   qoder: new Set(["image", "file", "timeline", "step", "system"]),
   zcode: new Set(["image", "system"]),
   codex: new Set(["image", "attachment", "file", "timeline", "step", "system"]),
   workbuddy: new Set(["image", "attachment", "file", "timeline", "step", "system"]),
+  claude: new Set(CLAUDE_UNSUPPORTED_PARTS),
 };
 
-const DROP_REASON: Record<HostId, string> = {
+const DROP_REASON: Partial<Record<HostId, string>> = {
   qoder: "Qoder has no equivalent part",
   zcode: "ZCode has no equivalent part",
   codex: "Codex rollout has no equivalent record",
   workbuddy: "WorkBuddy transcript has no equivalent record",
+  claude: "No resumable Claude Code representation",
 };
 
 function newNativeId(host: HostId): string {

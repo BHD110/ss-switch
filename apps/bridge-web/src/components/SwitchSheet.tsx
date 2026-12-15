@@ -12,7 +12,7 @@ import { Check, Copy, RefreshCw, RotateCcw, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
 import { bridge } from "../api";
-import { fidelityLabel, HOST_LABEL, HOST_ORDER, num, shortPath } from "../format";
+import { fidelityLabel, HOST_LABEL, num, shortPath } from "../format";
 import { type MessageKey, useI18n } from "../i18n";
 
 interface Props {
@@ -59,10 +59,10 @@ export function SwitchSheet({ open, source, hosts, sessions, history, onClose, o
 
   const sourceRef = source ? `${source.host}:${source.nativeId}` : "";
   const sourceId = source?.id ?? "";
-  const writableHosts = useMemo(() => {
-    const writable = hosts.filter((host) => host.capabilities.writable).map((host) => host.id);
-    return writable.length ? writable : HOST_ORDER;
-  }, [hosts]);
+  const writableHosts = useMemo(
+    () => hosts.filter((host) => host.capabilities.writable).map((host) => host.id),
+    [hosts],
+  );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset only when the selected session changes
   useEffect(() => {

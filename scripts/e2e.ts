@@ -1,8 +1,18 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeStore } from "../packages/bridge-store/src/index";
 import {
+  ClaudeCodeReader,
+  ClaudeCodeWriter,
   CodexReader,
   CodexWriter,
   QoderReader,
@@ -66,18 +76,21 @@ async function main(): Promise<void> {
     codexHome: join(root, ".codex"),
     zcodeHome: join(root, "zcode", ".zcode"),
     workbuddyHome: join(root, ".workbuddy"),
+    claudeHome: join(root, ".claude"),
   });
   const adapters = {
     qoder: new QoderReader(paths),
     codex: new CodexReader(paths),
     zcode: new ZcodeReader(paths),
     workbuddy: new WorkbuddyReader(paths),
+    claude: new ClaudeCodeReader(paths),
   };
   const writers = {
     qoder: new QoderWriter(paths),
     codex: new CodexWriter(paths),
     zcode: new ZcodeWriter(paths),
     workbuddy: new WorkbuddyWriter(paths),
+    claude: new ClaudeCodeWriter(paths, async () => "2.1.318"),
   };
   const store = new BridgeStore(join(root, "bridge.db"));
   const ctx: ImportContext = { paths, adapters, writers, store, backupRoot: join(root, "backups") };
@@ -283,6 +296,9 @@ async function main(): Promise<void> {
     rejected = true;
   }
   check("schema.fail-closed", rejected, "0099 rejected");
+  const schemaCleanup = new DatabaseSync(join(root, "zcode", ".zcode", "cli", "db", "db.sqlite"));
+  schemaCleanup.prepare("DELETE FROM schema_migration WHERE id=?").run("0099_future");
+  schemaCleanup.close();
 
   const undoCopy = await undoImport(ctx, copyResult.txId);
   check("undo.copy", undoCopy.ok, undoCopy.error ?? "");
@@ -434,6 +450,104 @@ async function main(): Promise<void> {
   };
   wbAfter.close();
   check("undo.workbuddy.removed", wbGone.c === 0, "row gone");
+
+  const claudeProject = join(paths.claudeHome, "projects", "demo");
+  const claudeId = "00000000-0000-4000-8000-0000000000cc";
+  mkdirSync(claudeProject, { recursive: true });
+  const claudeFile = join(claudeProject, `${claudeId}.jsonl`);
+  const claudeMessages = [
+    { type: "user", message: { role: "user", content: "Claude Code 端到端测试" } },
+    { type: "assistant", message: { role: "assistant", content: "测试回复" } },
+  ];
+  writeFileSync(
+    claudeFile,
+    claudeMessages
+      .map((message) =>
+        JSON.stringify({
+          ...message,
+          sessionId: claudeId,
+          version: "2.1.318",
+          cwd: workspace,
+          timestamp: "2026-11-07T10:00:00.000Z",
+        }),
+      )
+      .join("\n") + "\n",
+  );
+  const claudeBefore = await adapters.claude.deepFingerprint(claudeId);
+  const claudeCopy = await runImport(ctx, {
+    source: { host: "claude", nativeId: claudeId },
+    targetHost: "workbuddy",
+    mode: "new_copy",
+  });
+  check("run.claude-to-workbuddy", claudeCopy.ok, claudeCopy.error ?? "");
+  const claudeReadback = await adapters.workbuddy.read(claudeCopy.targetNativeId!);
+  check(
+    "claude.copy.readback",
+    claudeReadback.parts.some((part) => part.text === "测试回复"),
+  );
+  const claudeOverwrite = await runImport(ctx, {
+    source: { host: "workbuddy", nativeId: claudeCopy.targetNativeId! },
+    targetHost: "claude",
+    mode: "overwrite",
+    targetNativeId: claudeId,
+  });
+  check("claude.overwrite", claudeOverwrite.ok, claudeOverwrite.error ?? "");
+  check("claude.undo-overwrite", (await undoImport(ctx, claudeOverwrite.txId)).ok);
+  check("undo.claude-copy", (await undoImport(ctx, claudeCopy.txId)).ok);
+  check(
+    "claude.source-unchanged",
+    Boolean(claudeBefore) && (await adapters.claude.deepFingerprint(claudeId)) === claudeBefore,
+  );
+
+  const otherHosts = ["qoder", "zcode", "codex", "workbuddy"] as const;
+  for (const host of otherHosts) {
+    const fixture = fixtureDetail({ cwd: workspace, title: `${host} 与 Claude Code 互转` });
+    const original = await writers[host].insert(fixture, { cwd: workspace });
+    const before = await adapters[host].deepFingerprint(original.nativeId);
+    const toClaude = await runImport(ctx, {
+      source: { host, nativeId: original.nativeId },
+      targetHost: "claude",
+      mode: "new_copy",
+    });
+    check(`${host}.to-claude`, toClaude.ok, toClaude.error ?? "");
+    const nativeClaude = await adapters.claude.read(toClaude.targetNativeId!);
+    check(
+      `${host}.claude-readback`,
+      nativeClaude.turns.length === 2 &&
+        nativeClaude.parts.some((part) => part.text === "已收到第 2 条消息。"),
+    );
+    const fromClaude = await runImport(ctx, {
+      source: { host: "claude", nativeId: toClaude.targetNativeId! },
+      targetHost: host,
+      mode: "new_copy",
+    });
+    check(`claude.to-${host}`, fromClaude.ok, fromClaude.error ?? "");
+    const roundTrip = await adapters[host].read(fromClaude.targetNativeId!);
+    check(
+      `${host}.round-trip-readback`,
+      roundTrip.turns.length === 2 &&
+        roundTrip.parts.some((part) => part.text === "已收到第 2 条消息。"),
+    );
+    check(
+      `${host}.source-unchanged`,
+      Boolean(before) && (await adapters[host].deepFingerprint(original.nativeId)) === before,
+    );
+    check(
+      `${host}.undo-claude-copy`,
+      (await undoImport(ctx, toClaude.txId)).ok &&
+        !(await adapters.claude.deepFingerprint(toClaude.targetNativeId!)),
+    );
+  }
+  const unsupportedClaude = new ClaudeCodeWriter(paths, async () => "3.0.0");
+  let refusedUnknownVersion = false;
+  try {
+    await unsupportedClaude.assertSchema();
+  } catch (error) {
+    refusedUnknownVersion =
+      error instanceof Error &&
+      error.message.includes("Unsupported Claude Code transcript version");
+  }
+  check("claude.schema.fail-closed", refusedUnknownVersion);
 
   console.log(
     JSON.stringify({ passed: results.filter((item) => item.ok).length, failed: 0 }, null, 2),

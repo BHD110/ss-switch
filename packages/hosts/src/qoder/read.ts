@@ -38,6 +38,7 @@ interface DesktopRow {
   updated_at: number | null;
   created_at: number | null;
   product_mode: string | null;
+  archived: number | null;
 }
 
 const MAX_SCAN_FILES = 5000;
@@ -128,8 +129,12 @@ export class QoderReader implements HostAdapter {
     let db: Database | undefined;
     try {
       db = new DatabaseSync(this.paths.qoderDesktopDb, { readOnly: true });
+      const hasArchiveColumn = db
+        .prepare("SELECT 1 FROM pragma_table_info('chat_sessions') WHERE name='archived'")
+        .get();
       const statement = db.prepare(
-        `SELECT session_id, title, cwd, model, updated_at, created_at, product_mode
+        `SELECT session_id, title, cwd, model, updated_at, created_at, product_mode,
+                ${hasArchiveColumn ? "archived" : "NULL AS archived"}
          FROM chat_sessions WHERE deleted_at IS NULL`,
       );
       for (const row of statement.all() as unknown as DesktopRow[]) rows.set(row.session_id, row);
@@ -165,6 +170,7 @@ export class QoderReader implements HostAdapter {
         rawRef: file.path,
         fingerprint: `m:${meta.mtimeMs}:${meta.size}`,
         desktopVisible: Boolean(row),
+        archived: row?.archived === 1,
         counts: { turns: 0, parts: 0 },
       });
     }

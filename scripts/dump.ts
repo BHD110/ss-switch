@@ -1,20 +1,9 @@
-import {
-  CodexReader,
-  QoderReader,
-  resolvePaths,
-  WorkbuddyReader,
-  ZcodeReader,
-} from "../packages/hosts/src/index";
+import { createAdapters, resolvePaths } from "../packages/hosts/src/index";
 
 async function main(): Promise<void> {
   const [host, id] = process.argv.slice(2);
   const paths = resolvePaths();
-  const readers: Record<string, unknown> = {
-    workbuddy: new WorkbuddyReader(paths),
-    qoder: new QoderReader(paths),
-    codex: new CodexReader(paths),
-    zcode: new ZcodeReader(paths),
-  };
+  const readers: Record<string, unknown> = createAdapters(paths);
   const reader = readers[host!] as {
     read(nativeId: string): Promise<import("../packages/contracts/src/index").SessionDetail>;
   };

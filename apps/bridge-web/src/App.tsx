@@ -16,24 +16,26 @@ import { HistoryPanel } from "./components/HistoryPanel";
 import { HostRail } from "./components/HostRail";
 import { SessionList } from "./components/SessionList";
 import { SessionPreview } from "./components/SessionPreview";
+import { SettingsMenu } from "./components/SettingsMenu";
 import { SwitchSheet } from "./components/SwitchSheet";
 import { HOST_LABEL } from "./format";
 import { useI18n } from "./i18n";
 
 type Theme = "dark" | "light";
 
-const LANGUAGE_FLAGS = {
-  en: new URL("./assets/flags/us.svg", import.meta.url).href,
-  zh: new URL("./assets/flags/cn.svg", import.meta.url).href,
-};
-
 export function App() {
-  const { lang, setLang, t } = useI18n();
+  const { lang, t } = useI18n();
   const langRef = useRef(lang);
   langRef.current = lang;
   const [hosts, setHosts] = useState<HostStatus[]>([]);
   const [sessions, setSessions] = useState<StoredSession[]>([]);
   const [activeHost, setActiveHost] = useState<HostId | "all">("all");
+  const [hideArchived, setHideArchived] = useState(
+    () => localStorage.getItem("bridge-hide-archived") === "true",
+  );
+  const [hideQoderAgentChats, setHideQoderAgentChats] = useState(
+    () => localStorage.getItem("bridge-hide-qoder-agent-chats") === "true",
+  );
   const [text, setText] = useState("");
   const [selected, setSelected] = useState<{ host: HostId; nativeId: string }>();
   const [detail, setDetail] = useState<SessionDetail>();
@@ -61,6 +63,11 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
+    localStorage.setItem("bridge-hide-archived", String(hideArchived));
+    localStorage.setItem("bridge-hide-qoder-agent-chats", String(hideQoderAgentChats));
+  }, [hideArchived, hideQoderAgentChats]);
+
+  useEffect(() => {
     if (!ready) return;
     const api = bridge();
     const unsubscribe = api.onWindowStateChanged(setMaximized);
@@ -77,7 +84,7 @@ export function App() {
       setHosts(report.hosts);
       setScannedAt(report.scannedAt);
       const [list, transactions] = await Promise.all([
-        bridge().sessions({ limit: 1200 }),
+        bridge().sessions({ limit: "all" }),
         bridge()
           .history()
           .catch(() => undefined),
@@ -106,9 +113,26 @@ export function App() {
       .catch(() => setDivergence([]));
   }, [ready]);
 
+  const visibleSessions = useMemo(
+    () =>
+      sessions.filter(
+        (session) =>
+          !(hideArchived && session.archived) &&
+          !(hideQoderAgentChats && session.host === "qoder" && !session.desktopVisible),
+      ),
+    [sessions, hideArchived, hideQoderAgentChats],
+  );
+
+  const visibleHosts = useMemo(() => {
+    const counts = new Map<HostId, number>();
+    for (const session of visibleSessions)
+      counts.set(session.host, (counts.get(session.host) ?? 0) + 1);
+    return hosts.map((host) => ({ ...host, sessionCount: counts.get(host.id) ?? 0 }));
+  }, [hosts, visibleSessions]);
+
   const filtered = useMemo(() => {
     const needle = text.trim().toLowerCase();
-    return sessions.filter((session) => {
+    return visibleSessions.filter((session) => {
       if (activeHost !== "all" && session.host !== activeHost) return false;
       if (!needle) return true;
       return (
@@ -117,16 +141,16 @@ export function App() {
         session.nativeId.toLowerCase().includes(needle)
       );
     });
-  }, [sessions, activeHost, text]);
+  }, [visibleSessions, activeHost, text]);
 
   const selectedSession = useMemo(
     () =>
       selected
-        ? sessions.find(
+        ? visibleSessions.find(
             (session) => session.host === selected.host && session.nativeId === selected.nativeId,
           )
         : undefined,
-    [sessions, selected],
+    [visibleSessions, selected],
   );
 
   const openSession = useCallback(async (session: StoredSession) => {
@@ -210,7 +234,7 @@ export function App() {
   return (
     <div className={ready ? "app desktop-shell" : "app"}>
       <HostRail
-        hosts={hosts}
+        hosts={visibleHosts}
         activeHost={activeHost}
         scannedAt={scannedAt}
         onSelect={setActiveHost}
@@ -231,22 +255,6 @@ export function App() {
             )}
             <button
               type="button"
-              className="ghost language-button"
-              onClick={() => setLang(lang === "zh" ? "en" : "zh")}
-              title={t("langSwitchTitle")}
-              aria-label={`${t("langSwitchTitle")}: ${t("langSwitchLabel")}`}
-            >
-              <img
-                className="language-flag"
-                src={lang === "zh" ? LANGUAGE_FLAGS.en : LANGUAGE_FLAGS.zh}
-                alt=""
-                width="20"
-                height="15"
-              />
-              {t("langSwitchLabel")}
-            </button>
-            <button
-              type="button"
               className="ghost square-button"
               onClick={() => setHistoryOpen(true)}
               title={t("history")}
@@ -263,6 +271,12 @@ export function App() {
             >
               {theme === "dark" ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
             </button>
+            <SettingsMenu
+              hideArchived={hideArchived}
+              onHideArchived={setHideArchived}
+              hideQoderAgentChats={hideQoderAgentChats}
+              onHideQoderAgentChats={setHideQoderAgentChats}
+            />
           </div>
           {ready && (
             <div className="window-controls">
@@ -301,20 +315,19 @@ export function App() {
             sessions={filtered}
             selected={selected}
             text={text}
+            showProjectHost={activeHost === "all"}
             onText={setText}
             onSelect={(session) => void openSession(session)}
             divergence={divergence}
           />
           <SessionPreview
-            detail={detail}
-            loading={loadingDetail}
-            error={detailError}
-            selectedHost={selected?.host}
-            writable={
-              selected
-                ? (hosts.find((host) => host.id === selected.host)?.capabilities.writable ?? true)
-                : true
-            }
+            detail={selectedSession ? detail : undefined}
+            loading={Boolean(selectedSession) && loadingDetail}
+            error={selectedSession ? detailError : undefined}
+            selectedHost={selectedSession?.host}
+            canCopy={hosts.some(
+              (host) => host.id !== selectedSession?.host && host.capabilities.writable,
+            )}
             onSwitch={() => setSheetOpen(true)}
             onOpenFolder={(ref) => void openSessionFolder(ref)}
           />

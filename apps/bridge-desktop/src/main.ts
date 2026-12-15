@@ -3,6 +3,7 @@ import { mkdir, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import {
+  HOST_IDS,
   type HostId,
   type HostStatus,
   type ImportPlanRequest,
@@ -58,9 +59,18 @@ const paths: HostPaths = resolvePaths(
         codexHome: join(process.env.BRIDGE_CONFIG_ROOT, ".codex"),
         zcodeHome: join(process.env.BRIDGE_CONFIG_ROOT, ".zcode"),
         workbuddyHome: join(process.env.BRIDGE_CONFIG_ROOT, ".workbuddy"),
+        claudeHome: join(process.env.BRIDGE_CONFIG_ROOT, ".claude"),
       }
     : {},
 );
+
+const hostRoots: Record<HostId, string> = {
+  qoder: paths.qoderConfigDir,
+  codex: paths.codexHome,
+  zcode: paths.zcodeHome,
+  workbuddy: paths.workbuddyHome,
+  claude: paths.claudeHome,
+};
 
 let store: BridgeStore | undefined;
 let context: ImportContext | undefined;
@@ -112,15 +122,7 @@ async function hostStatuses(ctx: ImportContext, locale?: UiLocale): Promise<Host
           displayName: adapter.displayName,
           installed: false,
           detected: false,
-          root: paths[
-            id === "qoder"
-              ? "qoderConfigDir"
-              : id === "codex"
-                ? "codexHome"
-                : id === "zcode"
-                  ? "zcodeHome"
-                  : "workbuddyHome"
-          ],
+          root: hostRoots[id],
           sessionCount: 0,
           writeReady: false,
           writeBlockedReason: error instanceof Error ? error.message : String(error),
@@ -206,7 +208,7 @@ function assertSessionRef(ref: unknown): SessionRef {
   if (!value || typeof value.nativeId !== "string" || !value.nativeId) {
     throw new Error("Invalid session reference");
   }
-  if (!["qoder", "codex", "zcode", "workbuddy"].includes(value.host)) {
+  if (!HOST_IDS.includes(value.host)) {
     throw new Error("Unknown host");
   }
   return value;
@@ -266,13 +268,9 @@ function registerIpc(): void {
       return { ok: false, error: ui(locale, "路径为空", "Empty path") };
     }
     const target = resolve(rawPath);
-    const allowed = [
-      paths.qoderConfigDir,
-      paths.codexHome,
-      paths.zcodeHome,
-      paths.workbuddyHome,
-      app.getPath("userData"),
-    ].map((root) => resolve(root));
+    const allowed = [...Object.values(hostRoots), app.getPath("userData")].map((root) =>
+      resolve(root),
+    );
     if (!allowed.some((root) => target === root || target.startsWith(`${root}${sep()}`))) {
       return {
         ok: false,

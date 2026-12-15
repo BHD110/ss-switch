@@ -27,6 +27,11 @@ export function resolvePaths(overrides: Partial<HostPaths> = {}): HostPaths {
     zcodeHome: overrides.zcodeHome ?? process.env.BRIDGE_ZCODE_HOME ?? join(home, ".zcode"),
     workbuddyHome:
       overrides.workbuddyHome ?? process.env.BRIDGE_WORKBUDDY_HOME ?? join(home, ".workbuddy"),
+    claudeHome:
+      overrides.claudeHome ??
+      process.env.BRIDGE_CLAUDE_HOME ??
+      process.env.CLAUDE_CONFIG_DIR ??
+      join(home, ".claude"),
   };
 }
 
@@ -73,4 +78,8 @@ export function workbuddyProjectsDir(paths: HostPaths): string {
 
 export function workbuddySessionsDir(paths: HostPaths): string {
   return join(paths.workbuddyHome, "sessions");
+}
+
+export function claudeProjectsDir(paths: HostPaths): string {
+  return join(paths.claudeHome, "projects");
 }

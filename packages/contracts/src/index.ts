@@ -5,12 +5,11 @@
  * filesystem paths it can open, native database handles, or SQL.
  */
 
-export type HostId = "qoder" | "codex" | "zcode" | "workbuddy";
+export const HOST_IDS = ["qoder", "codex", "zcode", "workbuddy", "claude"] as const;
+export type HostId = (typeof HOST_IDS)[number];
 
 /** Interface language. Backend copy follows this so both halves agree. */
 export type UiLocale = "zh" | "en";
-
-export const HOST_IDS: readonly HostId[] = ["qoder", "codex", "zcode", "workbuddy"];
 
 export type Fidelity = "high" | "adapted" | "view_only";
 
@@ -98,6 +97,7 @@ export interface StoredSession {
   rawRef: string;
   fingerprint: string;
   desktopVisible: boolean;
+  archived?: boolean;
   counts: { turns: number; parts: number };
   /** Present when the session was imported by Bridge. */
   lineageId?: string;
@@ -225,7 +225,7 @@ export interface ScanReport {
 export interface SessionQuery {
   host?: HostId;
   text?: string;
-  limit?: number;
+  limit?: number | "all";
   includeCliOnly?: boolean;
 }
 

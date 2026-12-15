@@ -93,6 +93,39 @@ describe("BridgeStore", () => {
     db.close();
   });
 
+  it("keeps archive status after caching a transcript and updates it after rescanning", () => {
+    const db = store();
+    const archived = { ...session("a"), archived: true };
+    db.replaceSessionIndex("qoder", [archived, session("b")], ["a", "b"]);
+    db.saveDetail(detail(archived.id));
+    expect(db.listSessions({ limit: "all" }).filter((item) => item.archived)).toEqual([
+      expect.objectContaining({ id: archived.id }),
+    ]);
+    expect(db.cachedDetail(archived.id, "fp")?.session.archived).toBe(true);
+    db.replaceSessionIndex("qoder", [session("a")], ["a"]);
+    expect(db.getSession("qoder", "a")?.archived).toBe(false);
+    db.close();
+  });
+
+  it("reuses details on unchanged scans and rejects stale details after a transcript changes", () => {
+    const db = store();
+    const indexed = { ...session("a"), lineageId: "lin_a" };
+    const initial = detail(indexed.id);
+    db.replaceSessionIndex("qoder", [indexed], ["a"]);
+    db.saveDetail(initial, ["cached warning"]);
+    db.replaceSessionIndex("qoder", [indexed], ["a"]);
+    expect(db.cachedDetail(indexed.id, "fp")).toMatchObject({
+      session: { lineageId: "lin_a" },
+      warnings: ["cached warning"],
+    });
+    db.replaceSessionIndex("qoder", [{ ...indexed, fingerprint: "new" }], ["a"]);
+    db.saveDetail(initial);
+    expect(db.cachedDetail(indexed.id, "new")).toBeUndefined();
+    db.saveDetail({ ...initial, session: { ...initial.session, fingerprint: "new" } });
+    expect(db.cachedDetail(indexed.id, "new")?.session.fingerprint).toBe("new");
+    db.close();
+  });
+
   it("tracks lineage on both sides and deduplicates divergence", () => {
     const db = store();
     const id = db.addLineage({
@@ -134,6 +167,7 @@ describe("BridgeStore", () => {
     db.db.exec(`
       ALTER TABLE tx DROP COLUMN src_title;
       ALTER TABLE tx DROP COLUMN dst_title;
+      ALTER TABLE session DROP COLUMN archived;
       PRAGMA user_version=2;
       INSERT INTO tx(id, kind, src, dst, state, started_at)
       VALUES ('legacy', 'import', 'qoder:legacy:source', 'zcode:legacy:target', 'committed', 1);
@@ -144,6 +178,7 @@ describe("BridgeStore", () => {
     db.close();
 
     const migrated = new BridgeStore(path);
+    expect(migrated.getSession("qoder", "legacy:source")?.archived).toBe(false);
     expect(migrated.listTx()[0]).toMatchObject({ srcTitle: "旧会话", dstTitle: "旧会话副本" });
     migrated.createTx({
       id: "new",

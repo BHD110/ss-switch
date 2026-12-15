@@ -1,11 +1,14 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { ClaudeCodeReader } from "./claude/read";
 import { CodexReader } from "./codex/read";
 import { resolvePaths } from "./paths";
 import { QoderReader } from "./qoder/read";
+import { DatabaseSync } from "./sqlite";
 import { WorkbuddyReader } from "./workbuddy/read";
 
 const roots: string[] = [];
@@ -25,7 +28,75 @@ function jsonl(records: unknown[]): string {
 
 const ISO = "2026-11-07T10:00:00.000Z";
 
+describe("Claude Code reader", () => {
+  it("lists project sessions and normalizes their user, assistant and tool messages", async () => {
+    const home = tempRoot();
+    const project = join(home, "projects", "c-demo");
+    mkdirSync(join(project, "main", "subagents"), { recursive: true });
+    const message = (type: string, content: unknown, extra = {}) => ({
+      type,
+      cwd: "C:/demo",
+      timestamp: ISO,
+      message: { role: type, content },
+      ...extra,
+    });
+    writeFileSync(
+      join(project, "main.jsonl"),
+      jsonl([
+        message("user", "请读取文件"),
+        message("assistant", [
+          { type: "tool_use", id: "call", name: "Read", input: { file_path: "a.txt" } },
+        ]),
+        message("user", [{ type: "tool_result", tool_use_id: "call", content: "文件内容" }]),
+        message("assistant", "读完了"),
+        message("assistant", "子代理消息", { isSidechain: true }),
+        { type: "custom-title", customTitle: "演示项目" },
+      ]),
+    );
+    writeFileSync(
+      join(project, "main", "subagents", "agent-demo.jsonl"),
+      jsonl([message("user", "子任务")]),
+    );
+    const claude = new ClaudeCodeReader(resolvePaths({ claudeHome: home }));
+    expect(await claude.scan()).toMatchObject([
+      { nativeId: "main", cwd: "C:/demo", title: "演示项目" },
+    ]);
+    const detail = await claude.read("main");
+    expect(detail.turns).toHaveLength(1);
+    expect(detail.parts.map((part) => part.kind)).toEqual([
+      "text",
+      "tool_call",
+      "tool_result",
+      "text",
+    ]);
+    expect(detail.parts[2]?.mergedInto).toBe(detail.parts[1]?.id);
+    expect(detail.parts[3]?.text).toBe("读完了");
+  });
+});
+
 describe("Qoder reader", () => {
+  it("reads archive status from the desktop index and supports older indexes", async () => {
+    const root = tempRoot();
+    const paths = resolvePaths({ qoderConfigDir: root, qoderDesktopDb: join(root, "qoder.db") });
+    const project = join(root, "projects", "demo");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(
+      join(project, "q1.jsonl"),
+      jsonl([{ type: "workspace-directories", directories: ["C:/demo"] }]),
+    );
+    const db = new DatabaseSync(paths.qoderDesktopDb);
+    db.exec(`
+      CREATE TABLE chat_sessions(session_id TEXT, title TEXT, cwd TEXT, model TEXT,
+        updated_at INTEGER, created_at INTEGER, product_mode TEXT, deleted_at INTEGER, archived INTEGER);
+      INSERT INTO chat_sessions(session_id, title, archived) VALUES ('q1', 'Archived Qoder', 1);
+    `);
+    const reader = new QoderReader(paths);
+    expect((await reader.scan())[0]).toMatchObject({ archived: true, desktopVisible: true });
+    db.exec("ALTER TABLE chat_sessions DROP COLUMN archived");
+    db.close();
+    expect((await reader.scan())[0]).toMatchObject({ archived: false, desktopVisible: true });
+  });
+
   it("parses user, thinking, a paired tool call and assistant text", async () => {
     const root = tempRoot();
     const cwd = join(root, "work");
@@ -109,6 +180,83 @@ describe("Qoder reader", () => {
 });
 
 describe("Codex reader", () => {
+  it("opens archived rollouts and reads archive flags for rollouts still under sessions", async () => {
+    const root = tempRoot();
+    for (const [dir, id] of [
+      ["archived_sessions", "moved"],
+      ["sessions", "flagged"],
+      ["sessions", "active"],
+    ] as const) {
+      const path = join(root, dir);
+      mkdirSync(path, { recursive: true });
+      writeFileSync(
+        join(path, `rollout-test-${id}.jsonl`),
+        jsonl([{ type: "session_meta", payload: { id, cwd: "C:/demo", timestamp: ISO } }]),
+      );
+    }
+    const state = new DatabaseSync(join(root, "state_5.sqlite"));
+    state.exec(`
+      CREATE TABLE threads(id TEXT, title TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER, archived INTEGER);
+      INSERT INTO threads VALUES
+        ('flagged', 'Archived Codex', 'C:/demo', 1, 2, 1),
+        ('active', 'Active Codex', 'C:/demo', 1, 2, 0);
+    `);
+    state.close();
+    const reader = new CodexReader(resolvePaths({ codexHome: root }));
+    const sessions = await reader.scan();
+    expect(
+      sessions
+        .filter((session) => session.archived)
+        .map((session) => session.nativeId)
+        .sort(),
+    ).toEqual(["flagged", "moved"]);
+    expect((await reader.read("moved")).session.archived).toBe(true);
+    expect((await reader.read("flagged")).session.title).toBe("Archived Codex");
+  });
+
+  it("lists and opens compressed archive rollouts with or without indexed metadata", async () => {
+    const home = tempRoot();
+    const archive = join(home, "archived_sessions");
+    mkdirSync(archive);
+    const indexedId = "00000000-0000-4000-8000-000000000001";
+    for (const id of [indexedId, "unindexed"]) {
+      writeFileSync(
+        join(archive, `rollout-test-${id}.jsonl.zst`),
+        zstdCompressSync(
+          jsonl([
+            { type: "session_meta", payload: { id, cwd: "C:/demo", timestamp: ISO } },
+            {
+              type: "response_item",
+              timestamp: ISO,
+              payload: {
+                type: "message",
+                role: "user",
+                content: [{ type: "input_text", text: "压缩会话" }],
+              },
+            },
+          ]),
+        ),
+      );
+    }
+    const db = new DatabaseSync(join(home, "state_5.sqlite"));
+    db.exec(
+      `CREATE TABLE threads(id TEXT, title TEXT, cwd TEXT, created_at INTEGER, updated_at INTEGER, archived INTEGER)`,
+    );
+    db.prepare("INSERT INTO threads VALUES(?, 'Indexed archive', 'C:/demo', 1, 2, 1)").run(
+      indexedId,
+    );
+    db.close();
+    const reader = new CodexReader(resolvePaths({ codexHome: home }));
+    const sessions = await reader.scan();
+    expect(sessions).toHaveLength(2);
+    expect(sessions.every((session) => session.archived)).toBe(true);
+    expect(sessions.find((session) => session.nativeId === indexedId)?.title).toBe(
+      "Indexed archive",
+    );
+    expect((await reader.read(indexedId)).parts[0]?.text).toBe("压缩会话");
+    expect((await reader.read("unindexed")).parts[0]?.text).toBe("压缩会话");
+  });
+
   it("deduplicates the mirrored user prompt and filters harness context", async () => {
     const root = tempRoot();
     const cwd = join(root, "work");
@@ -202,6 +350,19 @@ describe("Codex reader", () => {
 });
 
 describe("WorkBuddy reader", () => {
+  it("marks a session whose database status is archived", async () => {
+    const root = tempRoot();
+    const db = new DatabaseSync(join(root, "workbuddy.db"));
+    db.exec(`
+      CREATE TABLE sessions(id TEXT, cwd TEXT, title TEXT, custom_title TEXT, status TEXT,
+        created_at INTEGER, updated_at INTEGER, deleted_at INTEGER, model TEXT, last_activity_at INTEGER);
+      INSERT INTO sessions(id, cwd, status) VALUES ('w1', 'C:/demo', 'archived');
+    `);
+    db.close();
+    const reader = new WorkbuddyReader(resolvePaths({ workbuddyHome: root }));
+    expect((await reader.scan())[0]).toMatchObject({ nativeId: "w1", archived: true });
+  });
+
   it("extracts the user_query from the context envelope", async () => {
     const root = tempRoot();
     const home = join(root, ".workbuddy");

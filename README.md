@@ -27,7 +27,7 @@
 - ZCode
 - Codex
 - WorkBuddy
-- *(Claude Code 等正在持续接入中)*
+- Claude Code（支持与其余四个客户端双向复制）
 
 ---
 
@@ -84,11 +84,11 @@ pnpm package:installer  # 需要本机安装 Inno Setup 6
 
 在 GitHub 仓库的 **Actions → Build Windows release → Run workflow** 中填写 `x.y.z` 格式版本号。默认只构建，两个 exe 可在该次运行的 Artifacts 中下载；勾选 **Publish a GitHub Release** 后，工作流还会创建 `v<版本号>` 标签和 Release 并附上两个 exe。已存在的同名标签不会被覆盖。构建过程中临时设置桌面包版本号，不会提交版本变更。
 
-首次启动会扫描四个 Agent 的本地数据，缓存在 `%APPDATA%\ss switch\bridge.db`。之后点“刷新”重新扫描。
+首次启动会扫描各 Agent 的本地数据，缓存在 `%APPDATA%\ss switch\bridge.db`。之后点“刷新”重新扫描。
 
 ## 使用方式
 
-1. 左侧选择 Agent（或“全部会话”），中间按工作目录分组的会话列表，右侧预览统一时间线。
+1. 左侧选择 Agent（或“全部会话”），点击中间的项目展开会话，右侧预览时间线。右上角的设置可以切换语言、隐藏已归档会话或隐藏 Qoder 智能体对话。
 2. 只需要关闭**目标**应用；源应用可以继续开着。
    - 目标 Agent 自动选另一个可写的 Agent，也可以手动切换；
    - 默认“新建副本”；
@@ -98,6 +98,8 @@ pnpm package:installer  # 需要本机安装 Inno Setup 6
 5. “历史”里查看每次导入、备份目录、撤销和分叉提示。
 
 写入 Qoder、ZCode、Codex 或 WorkBuddy 前，都要先完全退出对应的目标桌面应用。原因见“安全边界”。
+
+Claude Code 目标使用本机 `claude` 2.1 系列的项目会话格式。新建副本会生成独立会话，在项目目录执行 `claude --resume <id>` 可继续。覆盖已有会话需要关闭目标会话。工具调用、工具结果和思考记录以历史文本保留，二进制附件不随会话导入。
 
 如果目标暂时不能关闭，可以在确认页勾选“仍然写入（需重启目标应用）”：只对“新建副本”开放，立即写库并校验，重启目标后可见；覆盖模式不允许这样写。
 
@@ -109,8 +111,9 @@ pnpm package:installer  # 需要本机安装 Inno Setup 6
 | 导入备份          | `%APPDATA%\ss switch\backups\<tx>\`                                                                  |
 | Qoder 会话        | `~/.qoder-cn/projects/<slug>/<session>.jsonl` + `%APPDATA%\com.qodercn.app.stable\main.sqlite`       |
 | ZCode 会话        | `~/.zcode/cli/db/db.sqlite` + `~/.zcode/v2/tasks-index.sqlite`                                       |
-| Codex 会话        | `~/.codex/sessions/**/rollout-*.jsonl` + `~/.codex/session_index.jsonl` + `~/.codex/sqlite/codex.db` |
+| Codex 会话        | `~/.codex/sessions/` 和 `~/.codex/archived_sessions/` 下的 `.jsonl`、`.jsonl.zst` 会话记录 |
 | WorkBuddy 会话    | `~/.workbuddy/workbuddy.db` + `~/.workbuddy/projects/**/*.jsonl`                                     |
+| Claude Code 会话  | `~/.claude/projects/<project>/<session>.jsonl`，配置根目录也可由 `CLAUDE_CONFIG_DIR` 指定 |
 
 ## 目录结构
 
@@ -119,7 +122,7 @@ apps/bridge-desktop   Electron 主进程、preload、bootstrap、electron-builde
 apps/bridge-web       React 19 + Vite 界面
 packages/contracts    共享类型与 IPC 通道
 packages/bridge-store Bridge 自有 SQLite（索引/缓存/lineage/tx/divergence）
-packages/hosts        Qoder/Codex/ZCode/WorkBuddy 读取器 + 四个写入器
+packages/hosts        五个 Agent 各自的会话读取器和写入器
 packages/migrate      备份、导入计划、事务、撤销、分叉检测
 packages/verify       写入后断言
 scripts               m0 / e2e / doctor / probe / 打包辅助

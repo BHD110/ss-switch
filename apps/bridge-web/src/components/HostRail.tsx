@@ -9,6 +9,7 @@ const HOST_ICONS: Record<HostId, string> = {
   zcode: new URL("../assets/hosts/zcode.png", import.meta.url).href,
   codex: new URL("../assets/hosts/codex.svg", import.meta.url).href,
   workbuddy: new URL("../assets/hosts/workbuddy.svg", import.meta.url).href,
+  claude: new URL("../assets/hosts/claude-code.png", import.meta.url).href,
 };
 
 interface Props {

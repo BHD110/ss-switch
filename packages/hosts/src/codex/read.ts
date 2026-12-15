@@ -1,6 +1,7 @@
 import { type Dirent, existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { createZstdDecompress } from "node:zlib";
 import type {
   HostStatus,
   SessionDetail,
@@ -31,6 +32,21 @@ interface SessionIndexEntry {
   id?: string;
   thread_name?: string;
   updated_at?: string;
+}
+
+interface RolloutFile {
+  path: string;
+  archived: boolean;
+}
+
+interface ThreadState {
+  id: string;
+  title: string;
+  cwd: string;
+  model: string | null;
+  created_at: number;
+  updated_at: number;
+  archived: number;
 }
 
 export class CodexReader implements HostAdapter {
@@ -88,10 +104,9 @@ export class CodexReader implements HostAdapter {
     return map;
   }
 
-  private async files(): Promise<string[]> {
-    const result: string[] = [];
-    const root = codexSessionsDir(this.paths);
-    const walk = async (dir: string): Promise<void> => {
+  private async files(): Promise<RolloutFile[]> {
+    const result: RolloutFile[] = [];
+    const walk = async (dir: string, archived: boolean): Promise<void> => {
       let entries: Dirent[];
       try {
         entries = await readdir(dir, { withFileTypes: true });
@@ -100,72 +115,121 @@ export class CodexReader implements HostAdapter {
       }
       for (const entry of entries) {
         const full = join(dir, entry.name);
-        if (entry.isDirectory()) await walk(full);
-        else if (entry.name.endsWith(".jsonl") && entry.name.startsWith("rollout-")) {
-          result.push(full);
+        if (entry.isDirectory()) await walk(full, archived);
+        else if (entry.name.startsWith("rollout-") && /\.jsonl(?:\.zst)?$/.test(entry.name)) {
+          result.push({ path: full, archived });
         }
       }
     };
-    await walk(root);
+    await walk(codexSessionsDir(this.paths), false);
+    await walk(join(this.paths.codexHome, "archived_sessions"), true);
     return result;
   }
 
-  private threadVisible(nativeId: string): boolean {
+  private visibleThreadIds(): Set<string> | undefined {
     const db = codexDbPath(this.paths);
-    if (!existsSync(db)) return true;
+    if (!existsSync(db)) return undefined;
     let handle: Database | undefined;
     try {
       handle = new DatabaseSync(db, { readOnly: true });
-      const row = handle
-        .prepare("SELECT 1 FROM local_thread_catalog WHERE id=? LIMIT 1")
-        .get(nativeId);
-      return Boolean(row);
+      const rows = handle.prepare("SELECT id FROM local_thread_catalog").all() as { id: string }[];
+      return new Set(rows.map((row) => row.id));
     } catch {
-      return true;
+      return undefined;
     } finally {
       handle?.close();
     }
   }
 
+  private async threadStates(): Promise<Map<string, ThreadState>> {
+    const threads = new Map<string, ThreadState>();
+    let db: Database | undefined;
+    try {
+      const files = await readdir(this.paths.codexHome);
+      const states = files
+        .flatMap((file) => {
+          const version = /^state_(\d+)\.sqlite$/.exec(file)?.[1];
+          return version ? [{ file, version: Number(version) }] : [];
+        })
+        .sort((a, b) => b.version - a.version);
+      if (!states[0]) return threads;
+      db = new DatabaseSync(join(this.paths.codexHome, states[0].file), { readOnly: true });
+      const hasModel = db
+        .prepare("SELECT 1 FROM pragma_table_info('threads') WHERE name='model'")
+        .get();
+      const rows = db
+        .prepare(`SELECT id, title, cwd, created_at, updated_at, archived,
+                         ${hasModel ? "model" : "NULL AS model"} FROM threads`)
+        .all() as unknown as ThreadState[];
+      for (const row of rows) threads.set(row.id, row);
+    } catch {
+      // The archived rollout directory also works without a state database.
+    } finally {
+      db?.close();
+    }
+    return threads;
+  }
+
   async scan(): Promise<StoredSession[]> {
-    const index = await this.index();
-    const files = await this.files();
-    const sessions: StoredSession[] = [];
+    return this.scanRollouts(await this.files());
+  }
+
+  private async scanRollouts(files: RolloutFile[]): Promise<StoredSession[]> {
+    const [index, threads] = await Promise.all([this.index(), this.threadStates()]);
+    const visible = this.visibleThreadIds();
     // The same thread can have several rollout files (migrations/copies);
     // keep the newest one so the list and the store agree on a single row.
-    const latest = new Map<string, (typeof sessions)[number]>();
-    for (const path of files) {
+    const latest = new Map<string, { session: StoredSession; mtimeMs: number }>();
+    for (const { path, archived } of files) {
       const meta = await fileMeta(path);
-      const header = await this.header(path);
+      if (!meta.size) continue;
+      const name = rolloutBasename(path);
+      const indexedId = name.match(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i)?.[0];
+      // Most compressed rollouts have a state row that already contains their list metadata.
+      const indexed = path.endsWith(".zst") && indexedId ? threads.get(indexedId) : undefined;
+      const header = indexed
+        ? {
+            id: indexed.id,
+            cwd: indexed.cwd,
+            model: indexed.model ?? undefined,
+            createdAt: toMs(indexed.created_at),
+            firstUserText: undefined,
+          }
+        : await this.header(path).catch((error: NodeJS.ErrnoException) => {
+            // Archive and restore can move a file after enumeration.
+            if (error.code !== "ENOENT") throw error;
+            return undefined;
+          });
       if (!header) continue;
-      const nativeId =
-        header.id ??
-        path
-          .split(String.fromCharCode(92))
-          .join("/")
-          .split("/")
-          .pop()!
-          .replace(/\.jsonl$/, "");
+      const nativeId = header.id ?? name;
       const entry = index.get(nativeId);
+      const thread = threads.get(nativeId);
+      const markedArchived = archived || thread?.archived === 1;
       const candidate: StoredSession = {
         id: stableId("codex", nativeId),
         host: "codex",
         nativeId,
         cwd: header.cwd ?? "",
-        title: entry?.thread_name ?? titleFromText(header.firstUserText),
+        title:
+          firstString(entry?.thread_name, thread?.title) ?? titleFromText(header.firstUserText),
         model: header.model,
         createdAt: header.createdAt ?? meta.mtimeMs,
-        updatedAt: entry?.updated_at ? toMs(entry.updated_at) : meta.mtimeMs,
+        updatedAt:
+          (entry?.updated_at ? toMs(entry.updated_at) : toMs(thread?.updated_at)) || meta.mtimeMs,
         rawRef: path,
         fingerprint: `m:${meta.mtimeMs}:${meta.size}`,
-        desktopVisible: this.threadVisible(nativeId),
+        desktopVisible: markedArchived || (visible?.has(nativeId) ?? true),
+        archived: markedArchived,
         counts: { turns: 0, parts: 0 },
       };
       const previous = latest.get(nativeId);
-      if (!previous || previous.updatedAt < candidate.updatedAt) latest.set(nativeId, candidate);
+      if (!previous || previous.mtimeMs < meta.mtimeMs) {
+        latest.set(nativeId, { session: candidate, mtimeMs: meta.mtimeMs });
+      }
     }
-    sessions.push(...latest.values());
-    return sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+    return [...latest.values()]
+      .map(({ session }) => session)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   private async header(
@@ -182,7 +246,7 @@ export class CodexReader implements HostAdapter {
       firstUserText?: string;
     } = {};
     let seen = 0;
-    for await (const record of readJsonl(path)) {
+    for await (const record of readRollout(path)) {
       seen += 1;
       const payload = asRecord(record.payload);
       if (record.type === "session_meta" && payload) {
@@ -207,8 +271,21 @@ export class CodexReader implements HostAdapter {
     return result.id || result.cwd ? result : undefined;
   }
 
+  private async findSession(nativeId: string): Promise<StoredSession | undefined> {
+    const files = await this.files();
+    const named = files.filter(({ path }) => {
+      const filename = rolloutBasename(path);
+      return filename === nativeId || filename.endsWith(`-${nativeId}`);
+    });
+    const find = (items: StoredSession[]) => items.find((item) => item.nativeId === nativeId);
+    return (
+      (named.length ? find(await this.scanRollouts(named)) : undefined) ??
+      find(await this.scanRollouts(files))
+    );
+  }
+
   async read(nativeId: string): Promise<SessionDetail> {
-    const session = (await this.scan()).find((item) => item.nativeId === nativeId);
+    const session = await this.findSession(nativeId);
     if (!session) throw new Error(`Codex session not found: ${nativeId}`);
     const turns: StoredTurn[] = [];
     const parts: StoredPart[] = [];
@@ -256,7 +333,7 @@ export class CodexReader implements HostAdapter {
       ord += 1;
     };
 
-    for await (const record of readJsonl(session.rawRef)) {
+    for await (const record of readRollout(session.rawRef)) {
       const payload = asRecord(record.payload);
       if (!payload) continue;
       const ts = toMs(record.timestamp);
@@ -393,7 +470,7 @@ export class CodexReader implements HostAdapter {
   }
 
   async deepFingerprint(nativeId: string): Promise<string | undefined> {
-    const session = (await this.scan()).find((item) => item.nativeId === nativeId);
+    const session = await this.findSession(nativeId);
     if (!session) return undefined;
     return sha256File(session.rawRef);
   }
@@ -401,6 +478,14 @@ export class CodexReader implements HostAdapter {
   async isBusy(): Promise<boolean> {
     return false;
   }
+}
+
+function rolloutBasename(path: string): string {
+  return basename(path).replace(/\.jsonl(?:\.zst)?$/, "");
+}
+
+function readRollout(path: string): AsyncGenerator<Record<string, unknown>> {
+  return readJsonl(path, path.endsWith(".zst") ? createZstdDecompress() : undefined);
 }
 
 function looksLikeHarness(text: string): boolean {

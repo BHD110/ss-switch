@@ -118,31 +118,36 @@ export class ZcodeReader implements HostAdapter {
     }
   }
 
-  private visibleTaskIds(): Set<string> {
-    const ids = new Set<string>();
+  private taskArchiveStatuses(): Map<string, boolean> {
+    const tasks = new Map<string, boolean>();
     const path = zcodeTasksDbPath(this.paths);
-    if (!existsSync(path)) return ids;
+    if (!existsSync(path)) return tasks;
     let db: Database | undefined;
     try {
       db = new DatabaseSync(path, { readOnly: true });
+      const hasArchiveColumn = db
+        .prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='archived'")
+        .get();
       for (const row of db
-        .prepare("SELECT task_id FROM tasks WHERE deleted=0")
+        .prepare(`SELECT task_id, ${hasArchiveColumn ? "archived" : "0 AS archived"}
+                  FROM tasks WHERE deleted=0`)
         .all() as unknown as {
         task_id: string;
+        archived: number;
       }[]) {
-        ids.add(row.task_id);
+        tasks.set(row.task_id, tasks.get(row.task_id) === true || row.archived === 1);
       }
     } catch {
       // The index is a cache; a missing row only changes the visibility badge.
     } finally {
       db?.close();
     }
-    return ids;
+    return tasks;
   }
 
   async scan(): Promise<StoredSession[]> {
     if (!existsSync(zcodeDbPath(this.paths))) return [];
-    const visible = this.visibleTaskIds();
+    const tasks = this.taskArchiveStatuses();
     const db = this.openDb();
     try {
       const rows = db
@@ -169,6 +174,7 @@ export class ZcodeReader implements HostAdapter {
         } catch {
           model = undefined;
         }
+        const desktopArchive = archivedTask(tasks, row.id);
         sessions.push({
           id: stableId("zcode", row.id),
           host: "zcode",
@@ -180,8 +186,8 @@ export class ZcodeReader implements HostAdapter {
           updatedAt: row.time_updated,
           rawRef: `${zcodeDbPath(this.paths)}#${row.id}`,
           fingerprint: `z:${row.time_updated}:${row.message_count}`,
-          desktopVisible:
-            visible.has(row.id) || visible.has(`sess_${row.id.replace(/^session_/, "")}`),
+          desktopVisible: desktopArchive !== undefined,
+          archived: Boolean(row.time_archived) || desktopArchive === true,
           counts: { turns: 0, parts: 0 },
         });
       }
@@ -326,6 +332,8 @@ export class ZcodeReader implements HostAdapter {
         rawRef: `${zcodeDbPath(this.paths)}#${nativeId}`,
         fingerprint: `z:${row.time_updated}:${messages.length}`,
         desktopVisible: true,
+        archived:
+          Boolean(row.time_archived) || archivedTask(this.taskArchiveStatuses(), nativeId) === true,
         counts: { turns: turns.length, parts: parts.length },
       };
       if (hiddenMessages) warnings.add(`${hiddenMessages} hidden/system messages omitted`);
@@ -369,6 +377,10 @@ export class ZcodeReader implements HostAdapter {
     }
     return false;
   }
+}
+
+function archivedTask(tasks: Map<string, boolean>, id: string): boolean | undefined {
+  return tasks.get(id) ?? tasks.get(`sess_${id.replace(/^session_/, "")}`);
 }
 
 function pushLoadedPart(

@@ -143,6 +143,7 @@ export class WorkbuddyReader implements HostAdapter {
         rawRef: file ?? `${workbuddyDbPath(this.paths)}#${id}`,
         fingerprint: `m:${meta.mtimeMs}:${meta.size}`,
         desktopVisible: Boolean(row),
+        archived: row?.status?.toLowerCase() === "archived",
         counts: { turns: 0, parts: 0 },
       });
     }

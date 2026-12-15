@@ -140,6 +140,26 @@ function makeDb(home: string): void {
 }
 
 describe("ZCode reader", () => {
+  it("reads both the desktop task archive flag and the CLI archive timestamp", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ss-switch-zcode-"));
+    roots.push(home);
+    makeDb(home);
+    mkdirSync(join(home, "v2"));
+    const tasks = new DatabaseSync(join(home, "v2", "tasks-index.sqlite"));
+    tasks.exec("CREATE TABLE tasks(task_id TEXT, archived INTEGER, deleted INTEGER)");
+    tasks.exec("INSERT INTO tasks VALUES ('sess_s1', 1, 0)");
+    const reader = new ZcodeReader(resolvePaths({ zcodeHome: home }));
+    expect((await reader.scan())[0]).toMatchObject({ archived: true, desktopVisible: true });
+    expect((await reader.read("s1")).session.archived).toBe(true);
+    tasks.exec("UPDATE tasks SET archived=0");
+    tasks.close();
+    expect((await reader.scan())[0]?.archived).toBe(false);
+    const cli = new DatabaseSync(join(home, "cli", "db", "db.sqlite"));
+    cli.exec("UPDATE session SET time_archived=3000");
+    cli.close();
+    expect((await reader.scan())[0]?.archived).toBe(true);
+  });
+
   it("drops hidden system messages and maps tool parts", async () => {
     const root = mkdtempSync(join(tmpdir(), "ss-switch-zcode-"));
     roots.push(root);

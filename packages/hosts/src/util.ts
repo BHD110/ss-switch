@@ -3,6 +3,7 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import type { Transform } from "node:stream";
 
 export function sha256(text: string): string {
   return createHash("sha256").update(text).digest("hex");
@@ -28,8 +29,13 @@ export async function fileMeta(path: string): Promise<{ mtimeMs: number; size: n
   }
 }
 
-export async function* readJsonl(path: string): AsyncGenerator<Record<string, unknown>> {
-  const stream = createReadStream(path, { encoding: "utf8" });
+export async function* readJsonl(
+  path: string,
+  decompress?: Transform,
+): AsyncGenerator<Record<string, unknown>> {
+  const source = createReadStream(path);
+  if (decompress) source.on("error", (error) => decompress.destroy(error));
+  const stream = decompress ? source.pipe(decompress) : source;
   const lines = createInterface({ input: stream, crlfDelay: Number.POSITIVE_INFINITY });
   try {
     for await (const line of lines) {
@@ -46,7 +52,8 @@ export async function* readJsonl(path: string): AsyncGenerator<Record<string, un
     }
   } finally {
     lines.close();
-    stream.close();
+    source.destroy();
+    decompress?.destroy();
   }
 }
 

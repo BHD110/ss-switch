@@ -20,7 +20,7 @@ import type {
 } from "@bridge/contracts";
 import { type Database, DatabaseSync } from "./sqlite";
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS host (
@@ -153,9 +153,14 @@ export class BridgeStore {
       this.transaction(() => {
         const version = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
         if (version.user_version >= SCHEMA_VERSION) return;
+        if (version.user_version < 3) {
+          this.db.exec(`
+            ALTER TABLE tx ADD COLUMN src_title TEXT;
+            ALTER TABLE tx ADD COLUMN dst_title TEXT;
+          `);
+        }
         this.db.exec(`
-          ALTER TABLE tx ADD COLUMN src_title TEXT;
-          ALTER TABLE tx ADD COLUMN dst_title TEXT;
+          ALTER TABLE session ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
           PRAGMA user_version=${SCHEMA_VERSION};
         `);
       });
@@ -216,13 +221,15 @@ export class BridgeStore {
   ): { removed: number } {
     const insert = this.db.prepare(
       `INSERT INTO session(id, host, native_id, cwd, title, model, created_at, updated_at,
-                           raw_ref, fingerprint, desktop_visible, meta_json)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                           raw_ref, fingerprint, desktop_visible, archived, meta_json)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(host, native_id) DO UPDATE SET
          cwd=excluded.cwd, title=excluded.title, model=excluded.model,
          created_at=excluded.created_at, updated_at=excluded.updated_at,
          raw_ref=excluded.raw_ref, fingerprint=excluded.fingerprint,
-         desktop_visible=excluded.desktop_visible, meta_json=excluded.meta_json`,
+         desktop_visible=excluded.desktop_visible, archived=excluded.archived,
+         meta_json=json_patch(CASE WHEN json_valid(session.meta_json) THEN session.meta_json ELSE '{}' END,
+                              excluded.meta_json)`,
     );
     const keep = new Set(seenNativeIds);
     let removed = 0;
@@ -258,6 +265,7 @@ export class BridgeStore {
           session.rawRef,
           session.fingerprint,
           session.desktopVisible ? 1 : 0,
+          session.archived ? 1 : 0,
           JSON.stringify({
             lineageId: session.lineageId ?? null,
             importedTailHash: session.importedTailHash ?? null,
@@ -269,7 +277,7 @@ export class BridgeStore {
   }
 
   listSessions(query: SessionQuery = {}): StoredSession[] {
-    const limit = Math.max(1, Math.min(query.limit ?? 500, 5000));
+    const limit = query.limit === "all" ? -1 : Math.max(1, Math.min(query.limit ?? 500, 5000));
     const where: string[] = [];
     const params: (string | number)[] = [];
     if (query.host) {
@@ -283,8 +291,8 @@ export class BridgeStore {
       params.push(like, like);
     }
     const sql = `SELECT * FROM session ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-                 ORDER BY updated_at DESC LIMIT ${limit}`;
-    const rows = this.db.prepare(sql).all(...params) as unknown as SessionRow[];
+                 ORDER BY updated_at DESC LIMIT ?`;
+    const rows = this.db.prepare(sql).all(...params, limit) as unknown as SessionRow[];
     return rows.map(sessionFromRow);
   }
 
@@ -319,6 +327,8 @@ export class BridgeStore {
       | SessionRow
       | undefined;
     if (!session || session.fingerprint !== fingerprint) return undefined;
+    const meta = sessionMeta(session.meta_json);
+    if (meta.detailFingerprint !== fingerprint) return undefined;
     const parts = this.db
       .prepare("SELECT * FROM part WHERE session_id=? ORDER BY ord")
       .all(sessionId) as unknown as PartRow[];
@@ -326,13 +336,17 @@ export class BridgeStore {
       session: sessionFromRow(session),
       turns: turns.map(turnFromRow),
       parts: parts.map(partFromRow),
-      warnings: [],
+      warnings: meta.warnings ?? [],
     };
   }
 
   /** Persist a normalized transcript so reopened sessions render without re-reading. */
   saveDetail(detail: SessionDetail, warnings: string[] = []): void {
     this.transaction(() => {
+      const indexed = this.db
+        .prepare("SELECT fingerprint FROM session WHERE id=?")
+        .get(detail.session.id) as { fingerprint: string } | undefined;
+      if (indexed?.fingerprint !== detail.session.fingerprint) return;
       this.db.prepare("DELETE FROM turn WHERE session_id=?").run(detail.session.id);
       this.db.prepare("DELETE FROM part WHERE session_id=?").run(detail.session.id);
       const turnStmt = this.db.prepare(
@@ -373,8 +387,13 @@ export class BridgeStore {
         );
       }
       this.db
-        .prepare("UPDATE session SET meta_json=? WHERE id=?")
-        .run(JSON.stringify({ warnings }), detail.session.id);
+        .prepare(`UPDATE session SET meta_json=json_patch(
+                   CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END, ?
+                 ) WHERE id=?`)
+        .run(
+          JSON.stringify({ warnings, detailFingerprint: detail.session.fingerprint }),
+          detail.session.id,
+        );
     });
   }
 
@@ -383,12 +402,7 @@ export class BridgeStore {
       | { meta_json: string }
       | undefined;
     if (!row) return [];
-    try {
-      const parsed = JSON.parse(row.meta_json) as { warnings?: string[] };
-      return parsed.warnings ?? [];
-    } catch {
-      return [];
-    }
+    return sessionMeta(row.meta_json).warnings ?? [];
   }
 
   /** Full-transcript search for sessions whose parts are cached. */
@@ -597,6 +611,18 @@ export class BridgeStore {
     return row ? txFromRow(row) : undefined;
   }
 
+  getTxWrittenFingerprint(id: string): string | undefined {
+    const row = this.db
+      .prepare(`
+      SELECT json_extract(step.value, '$.detail') AS fingerprint
+      FROM tx, json_each(tx.steps_json) AS step
+      WHERE tx.id=? AND json_extract(step.value, '$.step')='written-fingerprint'
+      LIMIT 1
+    `)
+      .get(id) as { fingerprint: string } | undefined;
+    return row?.fingerprint;
+  }
+
   unfinishedTx(): TxSummary[] {
     return (
       this.db
@@ -662,6 +688,7 @@ interface SessionRow {
   raw_ref: string;
   fingerprint: string;
   desktop_visible: number;
+  archived: number;
   meta_json: string;
 }
 
@@ -746,13 +773,23 @@ function hostFromRow(row: HostRow): HostStatus {
   };
 }
 
-function sessionFromRow(row: SessionRow): StoredSession {
-  let meta: { lineageId?: string | null; importedTailHash?: string | null } = {};
+interface SessionMeta {
+  lineageId?: string | null;
+  importedTailHash?: string | null;
+  detailFingerprint?: string;
+  warnings?: string[];
+}
+
+function sessionMeta(json: string): SessionMeta {
   try {
-    meta = JSON.parse(row.meta_json || "{}");
+    return (JSON.parse(json) as SessionMeta | null) ?? {};
   } catch {
-    meta = {};
+    return {};
   }
+}
+
+function sessionFromRow(row: SessionRow): StoredSession {
+  const meta = sessionMeta(row.meta_json);
   return {
     id: row.id,
     host: row.host as HostId,
@@ -765,6 +802,7 @@ function sessionFromRow(row: SessionRow): StoredSession {
     rawRef: row.raw_ref,
     fingerprint: row.fingerprint,
     desktopVisible: row.desktop_visible === 1,
+    archived: row.archived === 1,
     counts: { turns: 0, parts: 0 },
     lineageId: meta.lineageId ?? undefined,
     importedTailHash: meta.importedTailHash ?? undefined,
